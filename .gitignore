@@ -1,0 +1,23 @@
+# build output
+build/
+out/
+*.exe
+*.o
+*.obj
+*.pdb
+
+# runtime downloads (too big for git)
+llama/
+models/
+data/
+*.gguf
+
+# logs
+*.log
+
+# editors / cmake noise
+.vscode/
+.idea/
+CMakeCache.txt
+CMakeFiles/
+cmake-build-*/
