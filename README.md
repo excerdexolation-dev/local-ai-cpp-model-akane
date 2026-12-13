@@ -58,11 +58,10 @@ powershell -ExecutionPolicy Bypass -File setup-llama.ps1
 run.bat
 ```
 
-After that, everyday use needs no terminal: double-click the **Akane** shortcut
-on your desktop (or `build\yandere.exe` itself). The exe locates `llama\` and
-`models\` on its own, even when launched from a shortcut, so the working
-directory does not matter. `run.bat` is just a thin wrapper for people who like
-a terminal.
+After that, everyday use needs no terminal: double-click `build\yandere.exe`, or
+make a desktop shortcut to it. The exe locates `llama\` and `models\` on its own,
+even when launched from a shortcut, so the working directory does not matter.
+`run.bat` is just a thin wrapper for people who like a terminal.
 
 `setup-llama.ps1` defaults to **Llama 3.2 1B Instruct** (~770 MB, Q4_K_M),
 which runs on CPU. It also installs the MSVC runtime if the llama.cpp binaries
