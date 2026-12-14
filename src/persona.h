@@ -31,6 +31,9 @@ class Persona {
 public:
     std::string name = "Akane";
     std::string userName = "you";
+    // From config.txt: what language she answers in, and how long she talks.
+    std::string language = "English";
+    std::string brevity = "1-2 sentences, max 25 words";
     // Optional: contents of persona.txt, so the user can rewrite her sheet.
     std::string customSheet;
     Mood mood;

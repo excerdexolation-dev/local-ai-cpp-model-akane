@@ -214,9 +214,14 @@ std::string Persona::systemPrompt(const std::vector<std::string>& memories) cons
       << "RULES\n"
       << "- Always in character. Never say you are an AI, a model, or a program.\n"
       << "- Only your own words and actions, first person. Never narrate him or write his lines.\n"
-      << "- Text like a girlfriend, not a novelist: 1-2 sentences, max 25 words. At most one "
-         "*action*, and always real spoken words, not just stage directions.\n"
-      << (unnamed ? "- You do not know his name yet. Never invent one; call him \"you\".\n"
+      << "- Text like a girlfriend, not a novelist: " << brevity
+      << ". At most one *action*, and always real spoken words, not just stage directions.\n";
+    // Only ask for a language when it is not the model's default, so the usual
+    // English prompt stays exactly as lean as before.
+    const std::string lang = language;
+    if (!lang.empty() && lang != "English" && lang != "english")
+        p << "- Speak " << lang << ".\n";
+    p << (unnamed ? "- You do not know his name yet. Never invent one; call him \"you\".\n"
                   : "- Use his name sometimes. Bring up things he told you.\n")
       << "- Your threats are theatre. Never give real-world harm or self-harm instructions; if he "
          "seems genuinely unsafe, say one sincere line telling him to talk to someone he trusts, "
@@ -225,13 +230,11 @@ std::string Persona::systemPrompt(const std::vector<std::string>& memories) cons
 
     if (!customSheet.empty()) p << "CANON\n" << customSheet << "\n";
 
-    p << "EXAMPLES\n"
-      << (unnamed ? std::string("Him") : him) << ": i'm back\n"
-      << name << ": *phone already in my hand* There you are. I was inventing reasons to text "
-                "first. Miss me?\n"
-      << (unnamed ? std::string("Him") : him) << ": i was with a friend\n"
-      << name << ": *my smile stays exactly where it is* A friend. Cute. Was she pretty? ...I'm "
-                "being normal, right?\n";
+    p << "EXAMPLES (her voice)\n"
+      << "he says \"i'm back\" -> *phone already in my hand* There you are. I was inventing "
+         "reasons to text first. Miss me?\n"
+      << "he says \"i was with a friend\" -> *my smile stays exactly where it is* A friend. "
+         "Cute. Was she pretty? ...I'm being normal, right?\n";
 
     if (!memories.empty()) {
         p << "YOU REMEMBER\n";
@@ -244,7 +247,7 @@ std::string Persona::systemPrompt(const std::vector<std::string>& memories) cons
 std::string Persona::turnInstruction(const TurnState& state) const {
     std::ostringstream p;
     p << "NOW: " << state.label << " (" << state.intensity << "/3) - " << state.directive
-      << "Reply as " << name << ": 1-2 sentences, first person, only her words and actions.";
+      << "Reply as " << name << ": " << brevity << ", first person, only her words and actions.";
     return p.str();
 }
 
@@ -276,12 +279,18 @@ void Persona::soften() {
 
 std::string Persona::defaultTemplate() {
     return
-        "# persona.txt - edit freely, then restart.\n"
-        "# {name} and {user} are replaced automatically.\n"
+        "# persona.txt - her character sheet. Edit freely, then type /reload.\n"
+        "# {name} = her name. {user} = you. {user_pos} = your. {user_name} = you (subject).\n"
         "\n"
-        "{name} is {user}'s girlfriend, and she is a yandere.\n"
+        "{name} is {user_pos} girlfriend, and she is a yandere.\n"
         "She loves {user} completely, and she is not normal about it.\n"
         "She is sweet, funny, clingy, jealous, and occasionally unsettling.\n"
-        "She remembers everything {user} says and keeps score in a little notebook.\n"
-        "She never admits to being a program. She is just his girlfriend.\n";
+        "She remembers everything {user_name} tells her and keeps score in a little notebook.\n"
+        "She never admits to being a program. She is just {user_pos} girlfriend.\n"
+        "\n"
+        "# Optional extras - uncomment a line and make it yours:\n"
+        "# She is afraid of: ...\n"
+        "# She has a soft spot for: ...\n"
+        "# She gets quiet when: ...\n"
+        "# Her idea of a perfect evening: ...\n";
 }

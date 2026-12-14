@@ -12,6 +12,9 @@ models/
 data/
 *.gguf
 
+# player-specific settings (created on first run)
+config.txt
+
 # logs
 *.log
 

@@ -2,6 +2,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cctype>
 #include <cstdio>
 #include <string>
 #include <windows.h>
@@ -38,12 +39,66 @@ inline void bold() { write("\x1b[1m"); }
 inline void dim() { write("\x1b[2m"); }
 inline void italic() { write("\x1b[3m"); }
 
-inline void pink() { fg(255, 105, 180); }
-inline void rose() { fg(255, 150, 175); }
-inline void blood() { fg(200, 40, 70); }
-inline void grey() { fg(140, 140, 150); }
-inline void lavender() { fg(200, 170, 255); }
-inline void mint() { fg(140, 230, 190); }
+// ---- palette (config.txt: theme=...) ----
+struct Rgb {
+    int r, g, b;
+};
+
+inline Rgb c_pink{255, 105, 180};
+inline Rgb c_rose{255, 150, 175};
+inline Rgb c_blood{200, 40, 70};
+inline Rgb c_grey{140, 140, 150};
+inline Rgb c_lavender{200, 170, 255};
+inline Rgb c_mint{140, 230, 190};
+
+inline void applyTheme(const std::string& theme) {
+    std::string t;
+    for (char ch : theme) t += static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+
+    if (t == "violet" || t == "purple") {
+        c_pink = {190, 120, 255};
+        c_rose = {215, 160, 255};
+        c_blood = {180, 60, 140};
+        c_grey = {150, 145, 165};
+        c_lavender = {160, 190, 255};
+        c_mint = {180, 220, 255};
+    } else if (t == "mint" || t == "green") {
+        c_pink = {90, 205, 165};
+        c_rose = {150, 230, 195};
+        c_blood = {200, 80, 90};
+        c_grey = {135, 150, 145};
+        c_lavender = {140, 205, 220};
+        c_mint = {120, 225, 190};
+    } else if (t == "mono" || t == "gray" || t == "grey") {
+        c_pink = {235, 235, 240};
+        c_rose = {200, 200, 205};
+        c_blood = {170, 90, 100};
+        c_grey = {130, 130, 135};
+        c_lavender = {215, 215, 220};
+        c_mint = {245, 245, 250};
+    } else if (t == "ocean" || t == "blue") {
+        c_pink = {90, 180, 255};
+        c_rose = {150, 210, 255};
+        c_blood = {200, 80, 120};
+        c_grey = {140, 150, 170};
+        c_lavender = {130, 220, 230};
+        c_mint = {140, 240, 220};
+    } else {  // rose (default)
+        c_pink = {255, 105, 180};
+        c_rose = {255, 150, 175};
+        c_blood = {200, 40, 70};
+        c_grey = {140, 140, 150};
+        c_lavender = {200, 170, 255};
+        c_mint = {140, 230, 190};
+    }
+}
+
+inline void pink() { fg(c_pink.r, c_pink.g, c_pink.b); }
+inline void rose() { fg(c_rose.r, c_rose.g, c_rose.b); }
+inline void blood() { fg(c_blood.r, c_blood.g, c_blood.b); }
+inline void grey() { fg(c_grey.r, c_grey.g, c_grey.b); }
+inline void lavender() { fg(c_lavender.r, c_lavender.g, c_lavender.b); }
+inline void mint() { fg(c_mint.r, c_mint.g, c_mint.b); }
 
 inline int width() {
     CONSOLE_SCREEN_BUFFER_INFO info;

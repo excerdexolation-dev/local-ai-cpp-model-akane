@@ -6,6 +6,7 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -21,6 +22,7 @@
 #include "console.h"
 #include "memory.h"
 #include "persona.h"
+#include "settings.h"
 
 namespace fs = std::filesystem;
 
@@ -31,10 +33,12 @@ struct Options {
     bool noType = false;
     bool noStream = false;
     int typeDelay = 9;
+    bool typeDelaySet = false;
     std::string name;
     std::string userName;
     std::string backend;
     std::string model;
+    std::string configPath;
 };
 
 void printHelp() {
@@ -46,6 +50,7 @@ void printHelp() {
         "  --model NAME     model id to send to that endpoint\n"
         "  --name NAME      rename her (default: Akane)\n"
         "  --me NAME        tell her your name\n"
+        "  --config FILE    use a different settings file (default: config.txt)\n"
         "  --no-type        print replies instantly\n"
         "  --no-stream      wait for the full reply instead of streaming tokens\n"
         "  --speed MS       typewriter delay per character (default 9)\n"
@@ -70,10 +75,14 @@ Options parseArgs(int argc, char** argv) {
         else if (a == "--me") next(o.userName);
         else if (a == "--backend") next(o.backend);
         else if (a == "--model") next(o.model);
+        else if (a == "--config") next(o.configPath);
         else if (a == "--speed") {
             std::string v;
             next(v);
-            if (!v.empty()) o.typeDelay = std::max(0, std::atoi(v.c_str()));
+            if (!v.empty()) {
+                o.typeDelay = std::max(0, std::atoi(v.c_str()));
+                o.typeDelaySet = true;
+            }
         }
     }
     return o;
@@ -122,6 +131,42 @@ std::string readTextFile(const fs::path& p) {
 void writeTextFile(const fs::path& p, const std::string& s) {
     std::ofstream out(p, std::ios::binary | std::ios::trunc);
     out << s;
+}
+
+// Maps config.txt reply_length to a line the model understands.
+std::string brevityFor(const std::string& length) {
+    std::string v = length;
+    for (char& c : v) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    if (v == "short") return "1 short sentence, max 12 words";
+    if (v == "long") return "2-3 sentences, max 45 words";
+    return "1-2 sentences, max 25 words";
+}
+
+// persona.txt is canon. Re-read it on start and on /reload so edits apply
+// without a rebuild. Supports {name}, {user}, {user_pos}, {user_name}.
+void loadSheet(const fs::path& root, Persona& persona) {
+    fs::path sheetPath = root / "persona.txt";
+    if (!fs::exists(sheetPath)) writeTextFile(sheetPath, Persona::defaultTemplate());
+
+    const bool unnamed = persona.userName.empty() || persona.userName == "you";
+    const std::string subject = unnamed ? "you" : persona.userName;
+    const std::string possessive = unnamed ? "your" : persona.userName + "'s";
+
+    std::string sheet = readTextFile(sheetPath);
+    sheet = replaceAll(sheet, "{name}", persona.name);
+    sheet = replaceAll(sheet, "{user_pos}", possessive);
+    sheet = replaceAll(sheet, "{user_name}", subject);
+    sheet = replaceAll(sheet, "{user}", subject);
+    // Old templates wrote "{user}'s"; make the unnamed case grammatical too.
+    sheet = replaceAll(sheet, "you's", "your");
+
+    std::string cleanSheet;
+    std::istringstream ss(sheet);
+    std::string line;
+    while (std::getline(ss, line)) {
+        if (!trim(line).empty() && line[0] != '#') cleanSheet += line + "\n";
+    }
+    persona.customSheet = cleanSheet;
 }
 
 void banner(const std::string& name) {
@@ -245,7 +290,10 @@ void farewell(const Persona& p, int delayMs) {
 int main(int argc, char** argv) {
     term::init();
     Options opt = parseArgs(argc, argv);
-    if (opt.noType || std::getenv("YANDERE_NO_TYPE")) opt.typeDelay = 0;
+    if (opt.noType || std::getenv("YANDERE_NO_TYPE")) {
+        opt.typeDelay = 0;
+        opt.typeDelaySet = true;  // --no-type wins over config.txt
+    }
 
     const fs::path exeDir = executableDir();
     const fs::path root = appRoot(exeDir);
@@ -255,47 +303,47 @@ int main(int argc, char** argv) {
     fs::path dataDir = root / "data";
     if (const char* env = std::getenv("YANDERE_DATA")) dataDir = fs::path(env);
 
+    // config.txt: everything a player might want to change without a rebuild.
+    const fs::path configPath = opt.configPath.empty() ? root / "config.txt" : fs::path(opt.configPath);
+    if (!fs::exists(configPath)) writeTextFile(configPath, settings::defaultFile());
+    settings::Settings cfg = settings::load(configPath);
+
+    term::applyTheme(cfg.theme);
+
     Memory memory(dataDir);
     memory.load();
 
     Persona persona;
-    persona.name = opt.name.empty() ? (memory.companionName.empty() ? "Akane" : memory.companionName)
-                                    : opt.name;
-    persona.userName = opt.userName.empty() ? memory.userName : opt.userName;
-    if (persona.userName.empty()) persona.userName = "you";
+    persona.name = !opt.name.empty()            ? opt.name
+                   : !cfg.companionName.empty() ? cfg.companionName
+                   : memory.companionName.empty() ? "Akane"
+                                                  : memory.companionName;
+    persona.userName = !opt.userName.empty()        ? opt.userName
+                       : !cfg.userName.empty()      ? cfg.userName
+                       : !memory.userName.empty()   ? memory.userName
+                                                    : "you";
+    persona.language = cfg.language.empty() ? "English" : cfg.language;
+    persona.brevity = brevityFor(cfg.replyLength);
+    if (!opt.typeDelaySet && cfg.typingMs >= 0) opt.typeDelay = cfg.typingMs;
+    double temperature = cfg.temperature > 0.0 ? cfg.temperature : 0.75;
+
     memory.companionName = persona.name;
     memory.userName = persona.userName;
 
     loadMood(dataDir / "mood.txt", persona);
-
-    // persona.txt: created once, then treated as canon.
-    fs::path sheetPath = root / "persona.txt";
-    if (!fs::exists(sheetPath)) {
-        writeTextFile(sheetPath, Persona::defaultTemplate());
-    }
-    std::string sheet = readTextFile(sheetPath);
-    sheet = replaceAll(sheet, "{name}", persona.name);
-    sheet = replaceAll(sheet, "{user}", persona.userName);
-    // Drop the leading comment lines so they don't end up in the prompt.
-    std::string cleanSheet;
-    {
-        std::istringstream ss(sheet);
-        std::string line;
-        while (std::getline(ss, line)) {
-            if (!trim(line).empty() && line[0] != '#') cleanSheet += line + "\n";
-        }
-    }
-    persona.customSheet = cleanSheet;
+    loadSheet(root, persona);
 
     banner(persona.name);
-    greeting(persona, memory.dayCount(), opt.typeDelay == 0 ? 0 : 6);
+    greeting(persona, memory.dayCount(), opt.typeDelay);
 
     brain::Backend backend;
+    const std::string backendOverride = !opt.backend.empty() ? opt.backend : cfg.backend;
+    const std::string modelOverride = !opt.model.empty() ? opt.model : cfg.model;
     if (!opt.offline) {
-        if (!opt.backend.empty()) {
-            backend.base = opt.backend;
+        if (!backendOverride.empty()) {
+            backend.base = backendOverride;
             while (!backend.base.empty() && backend.base.back() == '/') backend.base.pop_back();
-            backend.model = opt.model;
+            backend.model = modelOverride;
             backend.label = "manual endpoint";
             backend.online = true;
         } else {
@@ -334,7 +382,7 @@ int main(int argc, char** argv) {
         term::reset();
     }
     term::grey();
-    term::write("  /help for commands, /quit to leave. she will notice.\n\n");
+    term::write("  /help for commands, /config to make her yours, /quit to leave.\n\n");
     term::reset();
 
     // Facts are baked into the system prompt, so freeze them for the session:
@@ -391,7 +439,7 @@ int main(int argc, char** argv) {
             std::string rest = space == std::string::npos ? "" : trim(arg.substr(space + 1));
 
             if (first == "quit" || first == "exit" || first == "q") {
-                farewell(persona, opt.typeDelay == 0 ? 0 : 6);
+                farewell(persona, opt.typeDelay);
                 break;
             } else if (first == "help" || first == "?") {
                 term::grey();
@@ -402,7 +450,12 @@ int main(int argc, char** argv) {
                     "  /forget           wipe her memory of you\n"
                     "  /me <name>        change your name\n"
                     "  /name <name>      rename her\n"
+                    "  /theme <name>     rose, violet, mint, ocean, mono\n"
+                    "  /lang <language>  what language she speaks\n"
+                    "  /length <mode>    short, normal, long\n"
                     "  /speed <ms>       typewriter speed (0 = instant)\n"
+                    "  /config           where her settings live\n"
+                    "  /reload           re-read config.txt and persona.txt\n"
                     "  /model            which brain is she using\n"
                     "  /reconnect        re-scan for a model\n"
                     "  /quit             leave (she writes about it)\n\n");
@@ -453,6 +506,9 @@ int main(int argc, char** argv) {
                     persona.userName = rest;
                     memory.userName = rest;
                     memory.saveProfile();
+                    if (settings::hasActive(configPath, "user_name"))
+                        settings::setInFile(configPath, "user_name", rest);
+                    loadSheet(root, persona);
                     term::grey();
                     term::write("  okay. " + rest + ". I like the way that sounds.\n\n");
                 }
@@ -462,12 +518,96 @@ int main(int argc, char** argv) {
                     persona.name = rest;
                     memory.companionName = rest;
                     memory.saveProfile();
+                    if (settings::hasActive(configPath, "companion_name"))
+                        settings::setInFile(configPath, "companion_name", rest);
+                    loadSheet(root, persona);
                     term::grey();
                     term::write("  *tries it on* " + rest + ". Hm. Say it again later.\n\n");
                 }
                 term::reset();
+            } else if (first == "theme" || first == "colors") {
+                std::string t = lowerAscii(rest);
+                if (t == "rose" || t == "violet" || t == "purple" || t == "mint" ||
+                    t == "ocean" || t == "blue" || t == "mono" || t == "grey" ||
+                    t == "gray") {
+                    cfg.theme = t;
+                    term::applyTheme(t);
+                    settings::setInFile(configPath, "theme", t);
+                    term::grey();
+                    term::write("  recoloured. does it suit me?\n\n");
+                } else {
+                    term::grey();
+                    term::write("  themes: rose, violet, mint, ocean, mono\n\n");
+                }
+                term::reset();
+            } else if (first == "lang" || first == "language") {
+                if (!rest.empty()) {
+                    persona.language = rest;
+                    settings::setInFile(configPath, "language", rest);
+                    term::grey();
+                    term::write("  okay. from now on, " + rest + ".\n\n");
+                } else {
+                    term::grey();
+                    term::write("  I speak " + persona.language + ". /lang <language> to change it.\n\n");
+                }
+                term::reset();
+            } else if (first == "length" || first == "len") {
+                std::string v = lowerAscii(rest);
+                if (v == "short" || v == "normal" || v == "long") {
+                    cfg.replyLength = v;
+                    persona.brevity = brevityFor(v);
+                    settings::setInFile(configPath, "reply_length", v);
+                    term::grey();
+                    term::write("  " + v + " replies it is.\n\n");
+                } else {
+                    term::grey();
+                    term::write("  /length short | normal | long\n\n");
+                }
+                term::reset();
+            } else if (first == "config" || first == "settings") {
+                char tempBuf[16];
+                std::snprintf(tempBuf, sizeof tempBuf, "%.2f", temperature);
+                term::grey();
+                term::write("\n  file: " + configPath.string() + "\n"
+                            "  her name: " + persona.name + "   your name: " + persona.userName + "\n"
+                            "  language: " + persona.language + "   length: " + cfg.replyLength +
+                            "   theme: " + cfg.theme + "\n"
+                            "  temperature: " + std::string(tempBuf) +
+                            "   typing: " + (opt.typeDelay == 0 ? "instant" : std::to_string(opt.typeDelay) + " ms") +
+                            "\n  edit the file, then /reload.\n\n");
+                term::reset();
+            } else if (first == "reload") {
+                cfg = settings::load(configPath);
+                term::applyTheme(cfg.theme);
+                if (!cfg.companionName.empty()) {
+                    persona.name = cfg.companionName;
+                    memory.companionName = cfg.companionName;
+                }
+                if (!cfg.userName.empty()) {
+                    persona.userName = cfg.userName;
+                    memory.userName = cfg.userName;
+                }
+                persona.language = cfg.language.empty() ? "English" : cfg.language;
+                persona.brevity = brevityFor(cfg.replyLength);
+                if (!opt.typeDelaySet && cfg.typingMs >= 0) opt.typeDelay = cfg.typingMs;
+                temperature = cfg.temperature > 0.0 ? cfg.temperature : 0.75;
+                if (!cfg.backend.empty()) {
+                    backend.base = cfg.backend;
+                    while (!backend.base.empty() && backend.base.back() == '/')
+                        backend.base.pop_back();
+                    backend.label = "manual endpoint";
+                    backend.online = true;
+                }
+                if (!cfg.model.empty()) backend.model = cfg.model;
+                loadSheet(root, persona);
+                memory.saveProfile();
+                term::grey();
+                term::write("  reloaded. new name, colours, or words are live.\n\n");
+                term::reset();
             } else if (first == "speed") {
                 opt.typeDelay = std::max(0, std::atoi(rest.c_str()));
+                opt.typeDelaySet = true;
+                settings::setInFile(configPath, "typing_ms", std::to_string(opt.typeDelay));
                 term::grey();
                 term::write("  typing speed set.\n\n");
                 term::reset();
@@ -545,35 +685,63 @@ int main(int argc, char** argv) {
 
             bool started = false;
             std::string live;
-            auto onDelta = [&](const std::string& d) {
+            std::string pending;
+            bool prefixChecked = false;
+            auto startLine = [&]() {
                 if (!started) {
                     term::write("\r\x1b[2K");
                     printPrefix();
                     started = true;
                 }
-                term::write(d);
+            };
+            auto flushPending = [&]() {
+                if (prefixChecked) return;
+                prefixChecked = true;
+                if (pending.empty()) return;
+                std::string first = brain::stripRolePrefix(pending, persona.name);
+                pending.clear();
+                if (first.empty()) return;
+                startLine();
+                term::write(first);
+            };
+            auto onDelta = [&](const std::string& d) {
                 live += d;
+                if (prefixChecked) {
+                    startLine();
+                    term::write(d);
+                    return;
+                }
+                // Hold the first few characters back so an echoed "Akane:" is
+                // never flashed on screen. After this check, print normally.
+                pending += d;
+                if (pending.size() < persona.name.size() + 5 &&
+                    pending.find('\n') == std::string::npos)
+                    return;
+                flushPending();
             };
 
             brain::StreamResult result;
             if (!opt.noStream) {
-                result = brain::generateStream(backend, messages, onDelta);
+                result = brain::generateStream(backend, messages, onDelta, temperature);
             } else {
                 result.error = "streaming disabled";
             }
+            flushPending();
 
             if (result.ok) {
                 reply = brain::cleanReply(result.text, persona.name);
-                historyReply = result.text;  // exact tokens the server already cached
-                term::reset();
-                term::write("\n");
-                printedLive = true;
+                historyReply = brain::stripRolePrefix(result.text, persona.name);
+                if (!reply.empty()) {
+                    term::reset();
+                    term::write("\n");
+                    printedLive = true;
+                }
             } else if (started) {
                 // She got partway through; keep what she managed to say.
                 term::reset();
                 term::write("\n");
                 reply = brain::cleanReply(live, persona.name);
-                historyReply = live;
+                historyReply = brain::stripRolePrefix(live, persona.name);
                 printedLive = true;
             } else {
                 term::write("\r\x1b[2K");
@@ -582,11 +750,11 @@ int main(int argc, char** argv) {
                     term::write("\r   . . . still typing . . .   ");
                     term::reset();
                 }
-                brain::GenResult plain = brain::generate(backend, messages);
+                brain::GenResult plain = brain::generate(backend, messages, temperature);
                 term::write("\r\x1b[2K");
                 if (plain.ok) {
                     reply = brain::cleanReply(plain.text, persona.name);
-                    historyReply = plain.text;
+                    historyReply = brain::stripRolePrefix(plain.text, persona.name);
                 } else {
                     term::blood();
                     term::write("  [brain hiccup: " + plain.error + "]\n");

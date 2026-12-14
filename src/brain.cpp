@@ -426,23 +426,37 @@ StreamResult generateStream(const Backend& backend, const std::vector<Message>& 
     return out;
 }
 
-std::string cleanReply(const std::string& raw, const std::string& name) {
+// Strips "Name:", "**Name:**", or "**Name**:" prefixes the model sometimes
+// echoes, including the streamed first chunk. Returns the text untouched when
+// there is no such prefix.
+std::string stripRolePrefix(const std::string& raw, const std::string& name) {
     std::string t = trim(raw);
-
-    // Strip "Name:" / "**Name:**" style prefixes the model may echo.
-    std::string lowerName = lower(name);
+    const std::vector<std::string> labels = {name, "you", "him", "user", "assistant"};
     for (int guard = 0; guard < 3; ++guard) {
-        std::string lt = lower(t);
-        if (lt.rfind(lowerName + ":", 0) == 0) {
-            t = trim(t.substr(name.size() + 1));
-        } else if (lt.rfind("**" + lowerName + ":**", 0) == 0) {
-            t = trim(t.substr(name.size() + 5));
-        } else if (lt.rfind("**" + lowerName + "**:", 0) == 0) {
-            t = trim(t.substr(name.size() + 5));
-        } else {
-            break;
+        bool stripped = false;
+        const std::string lt = lower(t);
+        for (const auto& rawLabel : labels) {
+            const std::string label = lower(rawLabel);
+            if (label.empty()) continue;
+            if (lt.rfind(label + ":", 0) == 0) {
+                t = trim(t.substr(label.size() + 1));
+                stripped = true;
+                break;
+            }
+            if (lt.rfind("**" + label + ":**", 0) == 0 ||
+                lt.rfind("**" + label + "**:", 0) == 0) {
+                t = trim(t.substr(label.size() + 5));
+                stripped = true;
+                break;
+            }
         }
+        if (!stripped) break;
     }
+    return t;
+}
+
+std::string cleanReply(const std::string& raw, const std::string& name) {
+    std::string t = stripRolePrefix(raw, name);
 
     // Unwrap a fully quoted reply.
     if (t.size() >= 2 && t.front() == '"' && t.back() == '"') t = trim(t.substr(1, t.size() - 2));

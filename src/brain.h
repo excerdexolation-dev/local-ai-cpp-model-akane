@@ -61,4 +61,7 @@ std::string offlineReply(const Persona& persona, const TurnState& state,
 // Strips role prefixes, stray quotes and runaway output from a model reply.
 std::string cleanReply(const std::string& raw, const std::string& name);
 
+// Removes an echoed "Name:" / "**Name:**" prefix without other cleanup.
+std::string stripRolePrefix(const std::string& raw, const std::string& name);
+
 }  // namespace brain

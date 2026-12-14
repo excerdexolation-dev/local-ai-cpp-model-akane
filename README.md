@@ -119,13 +119,18 @@ run.bat
 | `/forget` | wipe every conversation and fact (asks for `yes`) |
 | `/me <name>` | change your name |
 | `/name <name>` | rename her |
+| `/theme <name>` | `rose`, `violet`, `mint`, `ocean`, `mono` |
+| `/lang <language>` | what language she speaks |
+| `/length <mode>` | `short`, `normal`, `long` |
+| `/config` | show the settings file and current values |
+| `/reload` | re-read `config.txt` and `persona.txt` |
 | `/model` | which brain is attached |
 | `/reconnect` | re-scan for a model |
 | `/speed <ms>` | typewriter speed, `0` = instant |
 | `/quit` | leave (she writes about it) |
 
 Startup flags: `--offline`, `--no-type`, `--no-stream`, `--speed MS`, `--name NAME`,
-`--me NAME`, `--backend URL`, `--model ID`, `--help`.
+`--me NAME`, `--config FILE`, `--backend URL`, `--model ID`, `--help`.
 
 Useful env vars: `YANDERE_DATA` (memory location), `YANDERE_NO_TYPE=1`,
 `YANDERE_API_BASE`, `YANDERE_MODEL`, `YANDERE_API_KEY`.
@@ -143,8 +148,9 @@ Measured on a 2-core i5-7300U with the 1B Q4_K_M model:
 
 Things already tuned:
 
-- `llama-server` is launched with `-t <logical cores>`, a 3072 context,
-  `--cache-reuse`, and prompt-cache reuse between turns.
+- `llama-server` is launched with `-t <logical cores>`, a 3072 context, and a
+  single slot (`-np 1`) so every turn reuses the same prompt cache instead of
+  round-robining into a cold one.
 - Replies are capped at ~70 tokens and the prompt asks for 1-2 sentences.
 - The system prompt is kept lean (~300 tokens instead of ~800) so prefill and
   attention stay cheap, and the per-turn mood block is sent separately so the
@@ -160,10 +166,33 @@ cores; this is CPU-bound.
 
 ## Make her yours
 
-`persona.txt` is created next to the exe on first run. Edit it and restart —
-its lines are appended to her system prompt as canon. `{name}` and `{user}` are
-substituted automatically. The core voice, hard limits and trigger logic live in
-`src/persona.cpp`.
+Everything a player usually wants to change lives in `config.txt`, created next
+to the exe on first run. It is plain text, fully commented, and needs no
+rebuild. Delete the `#` in front of a line to activate it, then type `/reload`
+in chat (or restart). The chat commands `/theme`, `/lang`, `/length`, and
+`/speed` write the same file for you.
+
+```ini
+companion_name=Akane     # her name
+user_name=               # yours (blank = she learns it in chat)
+language=English         # any language name
+reply_length=normal      # short | normal | long
+theme=rose               # rose | violet | mint | ocean | mono
+typing_ms=9              # typewriter delay, 0 = instant
+temperature=0.75         # 0.5 calm, 1.1 unhinged
+model=Llama-3.2-1B-Instruct-Q4_K_M.gguf
+backend=http://127.0.0.1:8091
+```
+
+Priority is: command-line flag, then `config.txt`, then the name saved in
+`data\profile.txt`. `YANDERE_API_BASE`, `YANDERE_MODEL`, and `YANDERE_DATA`
+still override discovery where they always did.
+
+`persona.txt` is her character sheet, also created on first run. Edit it and
+type `/reload`; its uncommented lines become canon in her system prompt.
+`{name}`, `{user}`, `{user_pos}` ("your"), and `{user_name}` are substituted
+automatically. Keep it short — every line costs latency. The core voice, hard
+limits, and trigger logic live in `src/persona.cpp`.
 
 ## How it fits together
 
@@ -174,6 +203,7 @@ src/brain.cpp    backend discovery, llama-server launcher, API call, fallback
 src/memory.cpp   transcript, facts, profile, diary (data\)
 src/http.cpp     WinHTTP POST/GET (no libcurl)
 src/json.h       header-only JSON escape/parse
+src/settings.h   config.txt loader (name, theme, language, length, model)
 src/console.h    UTF-8, ANSI colour, typewriter, meters
 ```
 
