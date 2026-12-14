@@ -37,6 +37,41 @@ std::string readAll(const fs::path& p) {
     return ss.str();
 }
 
+// Content words used for long-term recall. Short and extremely common words
+// are dropped so "i was with a friend today" matches on "friend".
+std::vector<std::string> keywords(const std::string& text) {
+    static const std::set<std::string> stop = {
+        "the",   "and",   "but",   "for",   "are",   "was",   "were",  "you",
+        "your",  "yours", "him",   "his",   "she",   "her",   "hers",  "they",
+        "them",  "this",  "that",  "these", "those", "with",  "have",  "has",
+        "had",   "not",   "what",  "when",  "where", "who",   "why",   "how",
+        "just",  "really","very",  "too",   "can",   "could", "would", "should",
+        "will",  "going", "gonna", "about", "from",  "into",  "over",  "under",
+        "again", "still", "ever",  "never", "always","something","anything",
+        "nothing","thing", "things","today", "tonight","yesterday","tomorrow",
+        "okay",  "yeah",  "yes",   "well",  "know",  "think", "said",  "say",
+        "tell",  "told",  "want",  "need",  "make",  "made",  "get",   "got",
+        "did",   "does",  "doing", "there", "here",  "then",  "than",  "now"};
+    std::vector<std::string> out;
+    std::string cur;
+    auto flush = [&]() {
+        if (cur.size() >= 3 && !stop.count(cur)) out.push_back(cur);
+        cur.clear();
+    };
+    for (unsigned char c : text) {
+        if (std::isalnum(c)) {
+            cur += static_cast<char>(std::tolower(c));
+        } else {
+            flush();
+        }
+    }
+    flush();
+    // One copy of each word is enough; repetition should not inflate a match.
+    std::sort(out.begin(), out.end());
+    out.erase(std::unique(out.begin(), out.end()), out.end());
+    return out;
+}
+
 }  // namespace
 
 Memory::Memory(fs::path dir) : dir_(std::move(dir)) {}
@@ -80,7 +115,7 @@ bool Memory::load() {
         if (json::getString(line, "role", role) && json::getString(line, "text", text))
             turns_.push_back({role, text});
     }
-    if (turns_.size() > 400) turns_.erase(turns_.begin(), turns_.end() - 400);
+    if (turns_.size() > 4000) turns_.erase(turns_.begin(), turns_.end() - 4000);
 
     // facts.txt
     std::ifstream facts(dir_ / "facts.txt");
@@ -117,16 +152,66 @@ std::vector<StoredTurn> Memory::recent(size_t maxTurns) const {
     return std::vector<StoredTurn>(turns_.end() - static_cast<long>(maxTurns), turns_.end());
 }
 
+std::vector<StoredTurn> Memory::relevant(const std::string& query, size_t maxTurns,
+                                         size_t skipRecent) const {
+    if (maxTurns == 0 || turns_.empty()) return {};
+    const std::vector<std::string> q = keywords(query);
+    if (q.empty()) return {};
+    const std::set<std::string> wanted(q.begin(), q.end());
+
+    struct Hit {
+        size_t index;
+        int score;
+    };
+    std::vector<Hit> hits;
+    const size_t end =
+        turns_.size() > skipRecent ? turns_.size() - skipRecent : 0;
+    for (size_t i = 0; i < end; ++i) {
+        if (turns_[i].role != "user") continue;  // things he actually told her
+        int score = 0;
+        for (const auto& w : keywords(turns_[i].text))
+            if (wanted.count(w)) ++score;
+        if (score > 0) hits.push_back({i, score});
+    }
+
+    std::sort(hits.begin(), hits.end(), [](const Hit& a, const Hit& b) {
+        if (a.score != b.score) return a.score > b.score;
+        return a.index > b.index;  // newer wins ties
+    });
+    if (hits.size() > maxTurns) hits.resize(maxTurns);
+    std::sort(hits.begin(), hits.end(),
+              [](const Hit& a, const Hit& b) { return a.index < b.index; });
+
+    std::vector<StoredTurn> out;
+    out.reserve(hits.size());
+    for (const auto& h : hits) out.push_back(turns_[h.index]);
+    return out;
+}
+
+std::string Memory::lastDiaryEntry(size_t maxBytes) const {
+    std::string all = readAll(dir_ / "diary.txt");
+    while (!all.empty() && std::isspace(static_cast<unsigned char>(all.back())))
+        all.pop_back();
+    if (all.empty()) return "";
+    const size_t sep = all.rfind("\n\n");
+    std::string last = sep == std::string::npos ? all : all.substr(sep + 2);
+    if (last.size() > maxBytes) last = last.substr(0, maxBytes - 3) + "...";
+    return last;
+}
+
 void Memory::extractFact(const std::string& userText) {
     // She only writes down the things that feel like they matter.
     const std::string text = trim(userText);
     if (text.size() < 8) return;
     const std::vector<std::string> markers = {
-        "i'm ", "i am ", "my name", "i work", "i study", "i live", "i like", "i love",
-        "i hate", "my birthday", "i have ", "i want", "i miss", "remember"};
+        "i'm ", "i am ", "my name", "my birthday", "my favorite", "my favourite",
+        "i work", "i study", "i live", "i like", "i love", "i hate", "i have ",
+        "i want", "i miss", "remember", "call me"};
     bool interesting = false;
     for (const auto& m : markers)
         if (startsWithICase(text, m)) interesting = true;
+    // "my cat is named Miso", "my sister lives in Osaka", etc.
+    if (!interesting && startsWithICase(text, "my ") && text.size() >= 12) interesting = true;
     if (!interesting) return;
 
     std::string fact = text.size() > 120 ? text.substr(0, 117) + "..." : text;
@@ -173,7 +258,7 @@ void Memory::writeDiary(const Persona& persona, int sessionTurns, const std::str
     else
         out << "Nothing bad happened, which is somehow worse.";
     out << "\n";
-    if (!daySummary.empty()) out << "I keep thinking about: \"" << daySummary << "\"\n";
+    if (!daySummary.empty()) out << "I keep thinking about: " << daySummary << "\n";
     out << "Love, " << persona.name << "\n\n";
 }
 

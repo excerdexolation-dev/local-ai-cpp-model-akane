@@ -6,6 +6,7 @@
 #include <cctype>
 #include <cstdlib>
 #include <ctime>
+#include <exception>
 #include <fstream>
 #include <random>
 #include <sstream>
@@ -96,11 +97,22 @@ fs::path findModel(const fs::path& dir) {
         fs::path p = dir / preferred;
         if (fs::exists(p, ec)) return p;
     }
-    for (const auto& p : fs::recursive_directory_iterator(dir, ec)) {
-        if (ec) break;
-        if (!p.is_regular_file()) continue;
-        std::string ext = lower(p.path().extension().string());
-        if (ext == ".gguf") return p.path();
+    // A recursive scan can throw on odd filesystems or locked folders, so ask
+    // for permission-denied to be skipped and step manually with error_code.
+    try {
+        fs::recursive_directory_iterator it(dir, fs::directory_options::skip_permission_denied,
+                                            ec);
+        const fs::recursive_directory_iterator end;
+        while (!ec && it != end) {
+            const fs::directory_entry& entry = *it;
+            std::error_code fec;
+            if (entry.is_regular_file(fec) && !fec) {
+                std::string ext = lower(entry.path().extension().string());
+                if (ext == ".gguf") return entry.path();
+            }
+            it.increment(ec);
+        }
+    } catch (const std::exception&) {
     }
     return {};
 }
@@ -336,7 +348,7 @@ std::string serverError(const HttpResponse& r) {
 }  // namespace
 
 GenResult generate(const Backend& backend, const std::vector<Message>& messages,
-                   double temperature, int maxTokens) {
+                   double temperature, int maxTokens, int timeoutMs) {
     GenResult out;
     if (!backend.online) {
         out.error = "backend offline";
@@ -346,7 +358,7 @@ GenResult generate(const Backend& backend, const std::vector<Message>& messages,
     HttpResponse r = httpDo("POST", backend.base + "/chat/completions",
                             chatBody(backend.model, backend.base, messages, temperature,
                                      maxTokens, false),
-                            "application/json", 180000, authHeaderFor(backend));
+                            "application/json", timeoutMs, authHeaderFor(backend));
 
     if (!r.networkOk) {
         out.error = "could not reach " + backend.base + ": " + r.error;

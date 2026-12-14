@@ -7,12 +7,18 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <memory>
+#include <mutex>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -27,6 +33,121 @@
 namespace fs = std::filesystem;
 
 namespace {
+
+char g_stage[160] = "startup";
+std::string g_tracePath;  // data\trace.log: breadcrumbs from the last run
+
+// Breadcrumbs for the last run. Unlike crash.log this needs no exception, so a
+// hard kill or a dead llama-server still leaves the last stage she reached.
+void appendTrace(const std::string& what) {
+    if (g_tracePath.empty()) return;
+    std::ofstream out(g_tracePath, std::ios::app);
+    if (!out) return;
+    char when[24] = "?";
+    std::time_t t = std::time(nullptr);
+    if (std::tm* tm = std::localtime(&t)) std::strftime(when, sizeof when, "%H:%M:%S", tm);
+    out << when << "  " << what << "\n";
+    out.flush();
+}
+
+// Truncated every launch, so it only ever describes the run that just died.
+void initTrace(const fs::path& dir) {
+    std::error_code ec;
+    fs::create_directories(dir, ec);
+    g_tracePath = (dir / "trace.log").string();
+    std::ofstream out(g_tracePath, std::ios::trunc);
+    if (!out) {
+        g_tracePath.clear();
+        return;
+    }
+    out << "--- run started ---\n";
+    out.flush();
+}
+
+void markStage(const char* s) {
+    std::snprintf(g_stage, sizeof g_stage, "%s", s);
+    appendTrace(s);
+}
+
+// Best-effort crash report. Called from an exception handler, so it avoids
+// anything that could allocate aggressively and tries several locations.
+void crashLog(const char* kind, const char* detail, unsigned long code = 0,
+              void* addr = nullptr) {
+    char when[32] = "?";
+    std::time_t t = std::time(nullptr);
+    if (std::tm* tm = std::localtime(&t))
+        std::strftime(when, sizeof when, "%Y-%m-%d %H:%M:%S", tm);
+
+    appendTrace(std::string("CRASH: ") + kind + " - " + (detail ? detail : ""));
+
+    char line[1200];
+    std::snprintf(line, sizeof line,
+                  "[%s] %s\n  stage: %s\n  code: 0x%08lx\n  address: %p\n  detail: %s\n",
+                  when, kind, g_stage, code, addr, detail ? detail : "");
+
+    char exe[MAX_PATH] = {0};
+    DWORD n = GetModuleFileNameA(nullptr, exe, sizeof exe);
+    std::string dir;
+    if (n && n < sizeof exe) {
+        dir.assign(exe, n);
+        size_t slash = dir.find_last_of("\\/");
+        if (slash != std::string::npos) dir.resize(slash);
+    }
+
+    std::vector<std::string> paths;
+    if (!dir.empty()) {
+        std::string dataDir = dir + "\\..\\data";
+        CreateDirectoryA(dataDir.c_str(), nullptr);
+        paths.push_back(dataDir + "\\crash.log");
+        paths.push_back(dir + "\\crash.log");
+    }
+    char tmp[MAX_PATH] = {0};
+    if (GetTempPathA(sizeof tmp, tmp)) paths.push_back(std::string(tmp) + "akane-crash.log");
+
+    for (const auto& p : paths) {
+        try {
+            std::ofstream out(p, std::ios::app);
+            if (out) {
+                out << line;
+                out.flush();
+                return;
+            }
+        } catch (...) {
+        }
+    }
+    std::fwrite(line, 1, std::strlen(line), stderr);
+    std::fflush(stderr);
+}
+
+LONG WINAPI crashFilter(EXCEPTION_POINTERS* ep) {
+    EXCEPTION_RECORD* er = ep ? ep->ExceptionRecord : nullptr;
+    char detail[192];
+    if (er && er->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && er->NumberParameters >= 2) {
+        unsigned long kind = er->ExceptionInformation[0];
+        std::snprintf(detail, sizeof detail, "access violation (%s) at 0x%llx",
+                      kind == 0 ? "read" : kind == 1 ? "write" : "execute",
+                      static_cast<unsigned long long>(er->ExceptionInformation[1]));
+    } else {
+        std::snprintf(detail, sizeof detail, "unhandled structured exception");
+    }
+    crashLog("native crash", detail, er ? er->ExceptionCode : 0,
+             er ? er->ExceptionAddress : nullptr);
+    return EXCEPTION_EXECUTE_HANDLER;
+}
+
+void terminateHandler() {
+    try {
+        if (auto e = std::current_exception()) std::rethrow_exception(e);
+    } catch (const std::exception& ex) {
+        crashLog("uncaught exception", ex.what());
+        std::abort();
+    } catch (...) {
+        crashLog("uncaught exception", "non-standard C++ exception");
+        std::abort();
+    }
+    crashLog("uncaught exception", "no active exception");
+    std::abort();
+}
 
 struct Options {
     bool offline = false;
@@ -95,6 +216,12 @@ std::string trim(const std::string& s) {
     return s.substr(a, b - a);
 }
 
+std::string shorten(const std::string& s, size_t maxLen) {
+    std::string t = trim(s);
+    if (t.size() <= maxLen) return t;
+    return t.substr(0, maxLen - 3) + "...";
+}
+
 std::string replaceAll(std::string s, const std::string& from, const std::string& to) {
     size_t pos = 0;
     while ((pos = s.find(from, pos)) != std::string::npos) {
@@ -107,7 +234,8 @@ std::string replaceAll(std::string s, const std::string& from, const std::string
 fs::path executableDir() {
     wchar_t buf[MAX_PATH * 4];
     DWORD n = GetModuleFileNameW(nullptr, buf, static_cast<DWORD>(sizeof(buf) / sizeof(buf[0])));
-    if (n == 0) return fs::current_path();
+    std::error_code ec;
+    if (n == 0) return fs::current_path(ec);  // never throws: a broken cwd is not fatal
     return fs::path(std::wstring(buf, n)).parent_path();
 }
 
@@ -115,7 +243,7 @@ fs::path executableDir() {
 // project root. Look at the exe, its parent, then the working directory.
 fs::path appRoot(const fs::path& exeDir) {
     std::error_code ec;
-    const std::vector<fs::path> candidates = {exeDir, exeDir.parent_path(), fs::current_path()};
+    const std::vector<fs::path> candidates = {exeDir, exeDir.parent_path(), fs::current_path(ec)};
     for (const auto& c : candidates) {
         if (fs::exists(c / "llama", ec) || fs::exists(c / "models", ec)) return c;
     }
@@ -288,8 +416,12 @@ void farewell(const Persona& p, int delayMs) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    SetUnhandledExceptionFilter(crashFilter);
+    std::set_terminate(terminateHandler);
+    markStage("startup");
     term::init();
     Options opt = parseArgs(argc, argv);
+    markStage("options parsed");
     if (opt.noType || std::getenv("YANDERE_NO_TYPE")) {
         opt.typeDelay = 0;
         opt.typeDelaySet = true;  // --no-type wins over config.txt
@@ -302,16 +434,19 @@ int main(int argc, char** argv) {
     }
     fs::path dataDir = root / "data";
     if (const char* env = std::getenv("YANDERE_DATA")) dataDir = fs::path(env);
+    initTrace(dataDir);
 
     // config.txt: everything a player might want to change without a rebuild.
     const fs::path configPath = opt.configPath.empty() ? root / "config.txt" : fs::path(opt.configPath);
     if (!fs::exists(configPath)) writeTextFile(configPath, settings::defaultFile());
     settings::Settings cfg = settings::load(configPath);
+    markStage("config loaded");
 
     term::applyTheme(cfg.theme);
 
     Memory memory(dataDir);
     memory.load();
+    markStage("memory loaded");
 
     Persona persona;
     persona.name = !opt.name.empty()            ? opt.name
@@ -332,6 +467,8 @@ int main(int argc, char** argv) {
 
     loadMood(dataDir / "mood.txt", persona);
     loadSheet(root, persona);
+    persona.diaryExcerpt = memory.lastDiaryEntry();
+    markStage("persona ready");
 
     banner(persona.name);
     greeting(persona, memory.dayCount(), opt.typeDelay);
@@ -340,6 +477,7 @@ int main(int argc, char** argv) {
     const std::string backendOverride = !opt.backend.empty() ? opt.backend : cfg.backend;
     const std::string modelOverride = !opt.model.empty() ? opt.model : cfg.model;
     if (!opt.offline) {
+        markStage("searching for model");
         if (!backendOverride.empty()) {
             backend.base = backendOverride;
             while (!backend.base.empty() && backend.base.back() == '/') backend.base.pop_back();
@@ -369,8 +507,13 @@ int main(int argc, char** argv) {
 
     if (backend.online) {
         std::string modelLabel = backend.model;
-        if (modelLabel.find('\\') != std::string::npos || modelLabel.find('/') != std::string::npos)
-            modelLabel = fs::path(modelLabel).filename().string();
+        if (modelLabel.find('\\') != std::string::npos || modelLabel.find('/') != std::string::npos) {
+            // Narrow path conversion can throw for non-ANSI model names.
+            try {
+                modelLabel = fs::path(modelLabel).filename().string();
+            } catch (const std::exception&) {
+            }
+        }
         term::mint();
         term::write("  brain: " + backend.label + "  [" + modelLabel + "]  " + backend.base +
                     "\n");
@@ -384,6 +527,7 @@ int main(int argc, char** argv) {
     term::grey();
     term::write("  /help for commands, /config to make her yours, /quit to leave.\n\n");
     term::reset();
+    markStage("backend ready");
 
     // Facts are baked into the system prompt, so freeze them for the session:
     // a new "i like..." would otherwise rewrite the prompt prefix and force a
@@ -395,7 +539,17 @@ int main(int argc, char** argv) {
     // at once (two slots on a 2-core CPU halve her speed).
     std::thread warmThread;
     bool warmPending = false;
+    // Lets shutdown wait for a warmup that is already finished but never stall
+    // on one that is still running (a detached thread at exit is the classic
+    // "window closed itself" crash).
+    struct WarmDone {
+        std::mutex m;
+        std::condition_variable cv;
+        bool done = false;
+    };
+    auto warmDone = std::make_shared<WarmDone>();
     if (backend.online) {
+        markStage("prompt warmup");
         std::string warmPrompt = persona.systemPrompt(sessionFacts);
         // Same shape as a real turn, instruction included, so the first reply
         // finds almost everything already in the cache.
@@ -404,24 +558,32 @@ int main(int argc, char** argv) {
         warmState.intensity = 1;
         warmState.directive = "A little on edge: sweet surface, something sharp underneath. ";
         std::string warmInstruction = persona.turnInstruction(warmState);
-        std::vector<StoredTurn> warmHistory = memory.recent(6);
+        std::vector<StoredTurn> warmHistory = memory.recent(12);
         brain::Backend warmBackend = backend;
-        warmThread = std::thread([warmBackend, warmPrompt, warmInstruction, warmHistory]() {
+        warmThread = std::thread([warmBackend, warmPrompt, warmInstruction, warmHistory, warmDone]() {
             std::vector<brain::Message> warm{{"system", warmPrompt}};
             for (const auto& t : warmHistory)
                 warm.push_back({t.role == "user" ? "user" : "assistant", t.text});
             warm.push_back({"system", warmInstruction});
             warm.push_back({"user", "hi"});
-            brain::generate(warmBackend, warm, 0.1, 1);
+            // Short timeout: this thread is waited on at exit, so a wedged
+            // server must not be able to hang the window.
+            brain::generate(warmBackend, warm, 0.1, 1, 20000);
+            {
+                std::lock_guard<std::mutex> lock(warmDone->m);
+                warmDone->done = true;
+            }
+            warmDone->cv.notify_all();
         });
         warmPending = true;
     }
 
     int sessionTurns = 0;
-    std::string lastUserText;
+    std::vector<std::string> sessionSaid;
 
     std::string line;
     while (true) {
+        markStage("waiting for input");
         term::lavender();
         term::bold();
         term::write(persona.userName + " \xE2\x80\xBA ");
@@ -432,6 +594,7 @@ int main(int argc, char** argv) {
 
         // ---- commands ----
         if (line[0] == '/') {
+            markStage("chat command");
             std::string cmd = lowerAscii(line);
             std::string arg = trim(line.substr(1));
             auto space = arg.find(' ');
@@ -446,6 +609,7 @@ int main(int argc, char** argv) {
                 term::write(
                     "\n  /stats            her meters\n"
                     "  /diary            read her diary\n"
+                    "  /recall [topic]   what she remembers about you\n"
                     "  /remember <text>  make her remember something\n"
                     "  /forget           wipe her memory of you\n"
                     "  /me <name>        change your name\n"
@@ -473,6 +637,48 @@ int main(int argc, char** argv) {
                     term::write("\n" + d);
                     term::reset();
                 }
+            } else if (first == "recall" || first == "memory") {
+                auto facts = memory.facts();
+                bool printed = false;
+                term::lavender();
+                term::italic();
+                term::write("\n");
+                if (!facts.empty()) {
+                    printed = true;
+                    term::write("  things I know about you:\n");
+                    size_t start = facts.size() > 6 ? facts.size() - 6 : 0;
+                    for (size_t i = start; i < facts.size(); ++i)
+                        term::write("    - " + facts[i] + "\n");
+                }
+                if (!rest.empty()) {
+                    auto hits = memory.relevant(rest, 4, 0);
+                    if (!hits.empty()) {
+                        printed = true;
+                        term::write("  I remember you said:\n");
+                        for (const auto& h : hits)
+                            term::write("    \"" + shorten(h.text, 140) + "\"\n");
+                    } else {
+                        term::write("  I don't remember anything about \"" + rest + "\". "
+                                    "Tell me again?\n");
+                        printed = true;
+                    }
+                } else {
+                    auto turns = memory.recent(24);
+                    std::vector<std::string> said;
+                    for (const auto& t : turns)
+                        if (t.role == "user") said.push_back(t.text);
+                    if (!said.empty()) {
+                        printed = true;
+                        term::write("  last things you told me:\n");
+                        size_t start = said.size() > 6 ? said.size() - 6 : 0;
+                        for (size_t i = start; i < said.size(); ++i)
+                            term::write("    \"" + shorten(said[i], 140) + "\"\n");
+                    }
+                }
+                if (!printed)
+                    term::write("  nothing yet. Talk to me and I'll start keeping score.\n");
+                term::write("\n");
+                term::reset();
             } else if (first == "remember") {
                 if (rest.empty()) {
                     term::grey();
@@ -492,6 +698,7 @@ int main(int argc, char** argv) {
                 if (lowerAscii(trim(confirm)) == "yes") {
                     memory.forget();
                     sessionFacts.clear();
+                    persona.diaryExcerpt.clear();
                     persona.soften();
                     saveMood(dataDir / "mood.txt", persona);
                     term::grey();
@@ -634,8 +841,10 @@ int main(int argc, char** argv) {
         }
 
         // ---- a real message ----
+        markStage("generating reply");
         TurnState state = persona.react(line);
-        lastUserText = line;
+        sessionSaid.push_back(line);
+        if (sessionSaid.size() > 4) sessionSaid.erase(sessionSaid.begin());
 
         std::string detected;
         if (detectName(line, detected) && persona.userName == "you") {
@@ -665,21 +874,41 @@ int main(int argc, char** argv) {
             term::reset();
 
             std::vector<brain::Message> messages;
+            // Long-term recall is promoted into the stable prompt so a small
+            // model cannot ignore it in the tail. It only rewrites the prefix
+            // when a genuinely new old memory surfaces, not every turn.
+            auto recalled = memory.relevant(line, 2, 12);
+            for (const auto& t : recalled) {
+                std::string fact = shorten(t.text, 140);
+                if (std::find(sessionFacts.begin(), sessionFacts.end(), fact) == sessionFacts.end())
+                    sessionFacts.push_back(fact);
+            }
+            if (!recalled.empty() && std::getenv("YANDERE_DEBUG")) {
+                term::grey();
+                term::write("\r  [debug] recalled " + std::to_string(recalled.size()) +
+                            " earlier message(s)\n");
+                term::reset();
+            }
+
             messages.push_back({"system", persona.systemPrompt(sessionFacts)});
-            for (const auto& t : memory.recent(6))
+            for (const auto& t : memory.recent(12))
                 messages.push_back({t.role == "user" ? "user" : "assistant", t.text});
             // The volatile part goes last so the big stable prefix stays cached.
             std::string instruction = persona.turnInstruction(state);
             // Facts learned mid-session go in the tail (they don't touch the
             // cached system prompt). Keep it to the two newest.
             const auto& allFacts = memory.facts();
-            if (allFacts.size() > sessionFacts.size()) {
-                size_t fresh = allFacts.size() - sessionFacts.size();
-                size_t n = std::min<size_t>(2, fresh);
+            std::vector<std::string> freshFacts;
+            for (const auto& f : allFacts)
+                if (std::find(sessionFacts.begin(), sessionFacts.end(), f) == sessionFacts.end())
+                    freshFacts.push_back(f);
+            if (!freshFacts.empty()) {
+                size_t n = std::min<size_t>(2, freshFacts.size());
                 instruction += " Just learned:";
-                for (size_t i = allFacts.size() - n; i < allFacts.size(); ++i)
-                    instruction += " " + allFacts[i] + ";";
+                for (size_t i = freshFacts.size() - n; i < freshFacts.size(); ++i)
+                    instruction += " " + freshFacts[i] + ";";
             }
+            if (!recalled.empty()) instruction += " Use what you remember about this.";
             messages.push_back({"system", instruction});
             messages.push_back({"user", line});
 
@@ -727,6 +956,7 @@ int main(int argc, char** argv) {
                 result.error = "streaming disabled";
             }
             flushPending();
+            markStage("reply received");
 
             if (result.ok) {
                 reply = brain::cleanReply(result.text, persona.name);
@@ -775,6 +1005,7 @@ int main(int argc, char** argv) {
 
         if (reply.empty()) reply = "*looks at you* ...Say something. Anything.";
         if (historyReply.empty()) historyReply = reply;
+        markStage("saving state");
 
         memory.addTurn("user", line);
         memory.addTurn("assistant", historyReply);
@@ -796,13 +1027,32 @@ int main(int argc, char** argv) {
         memory.saveProfile();
     }
 
+    markStage("shutdown");
     if (sessionTurns > 0) {
-        memory.writeDiary(persona, sessionTurns, lastUserText);
+        std::string diarySummary;
+        if (!sessionSaid.empty()) {
+            diarySummary = "you told me";
+            for (const auto& s : sessionSaid) diarySummary += " \"" + shorten(s, 80) + "\"";
+        }
+        memory.writeDiary(persona, sessionTurns, diarySummary);
         term::grey();
         term::write("  (she wrote in her diary)\n");
         term::reset();
     }
-    if (warmThread.joinable()) warmThread.detach();  // never stall exit on a warmup
+    if (warmThread.joinable()) {
+        // Wait briefly for the warmup. If she is still thinking, let her go:
+        // the request has its own 20s ceiling, so it cannot outlive the process
+        // by much (and a normal quit or chat join finished it long ago).
+        std::unique_lock<std::mutex> lock(warmDone->m);
+        if (warmDone->cv.wait_for(lock, std::chrono::seconds(3),
+                                   [&] { return warmDone->done; })) {
+            lock.unlock();
+            warmThread.join();
+        } else {
+            lock.unlock();
+            warmThread.detach();
+        }
+    }
     memory.saveProfile();
     saveMood(dataDir / "mood.txt", persona);
     if (backend.online && backend.base == "http://127.0.0.1:8091") {
@@ -810,5 +1060,6 @@ int main(int argc, char** argv) {
         term::write("  (llama-server stays warm on :8091 - stop-server.bat closes it)\n");
         term::reset();
     }
+    appendTrace("clean exit");
     return 0;
 }

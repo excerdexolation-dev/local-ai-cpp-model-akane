@@ -36,8 +36,11 @@ underneath"), so her tone shifts on its own. The meters persist between
 sessions, and after you leave she writes a diary entry about it.
 
 She also remembers: facts you state about yourself go into a little notebook
-(`data/facts.txt`) and are fed back to the model, along with the last 6 turns
-of conversation. `/forget` is the only way out.
+(`data/facts.txt`) and are fed back to the model, along with the last 12
+messages and her diary entry from your previous visit. Older messages are
+searched by keyword when a topic comes up again, so a detail from days ago can
+resurface without stuffing the whole transcript into the model. `/recall
+<topic>` shows what she has on file; `/forget` is the only way out.
 
 ## Quick start
 
@@ -115,6 +118,7 @@ run.bat
 | --- | --- |
 | `/stats` | show her five meters |
 | `/diary` | read what she wrote after previous visits |
+| `/recall [topic]` | what she remembers about you, or about a topic |
 | `/remember <text>` | force a memory in |
 | `/forget` | wipe every conversation and fact (asks for `yes`) |
 | `/me <name>` | change your name |
@@ -205,12 +209,18 @@ src/http.cpp     WinHTTP POST/GET (no libcurl)
 src/json.h       header-only JSON escape/parse
 src/settings.h   config.txt loader (name, theme, language, length, model)
 src/console.h    UTF-8, ANSI colour, typewriter, meters
+diagnose.bat     runs her with crash reporting and prints the report
 ```
 
 Rebuild with `build.bat` (g++) or `cmake -B build && cmake --build build`.
 
 ## Troubleshooting
 
+- **She closes the window / dies** — run `diagnose.bat` instead of the shortcut.
+  It restarts her with crash reporting on and keeps the window open afterwards,
+  printing `data\trace.log` (the last stage she reached), `data\crash.log` (a
+  native fault: exception code and address), and the exit code. If she dies
+  again, the last line of `trace.log` names what she was doing.
 - **She answers instantly and never uses the model** — she fell back to the
   scripted brain. Start with the `brain:` line; `/reconnect` re-scans. Check
   `data\llama-server.log` for load errors.

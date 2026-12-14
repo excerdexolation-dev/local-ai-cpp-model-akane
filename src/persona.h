@@ -36,6 +36,8 @@ public:
     std::string brevity = "1-2 sentences, max 25 words";
     // Optional: contents of persona.txt, so the user can rewrite her sheet.
     std::string customSheet;
+    // Her most recent diary entry, included so she remembers the last visit.
+    std::string diaryExcerpt;
     Mood mood;
 
     // Updates the meters from what the user just said, then derives the

@@ -39,7 +39,7 @@ bool startLocalServer(const std::filesystem::path& appDir, std::string& note);
 void stopLocalServer();
 
 GenResult generate(const Backend& backend, const std::vector<Message>& messages,
-                   double temperature = 0.75, int maxTokens = 60);
+                   double temperature = 0.75, int maxTokens = 60, int timeoutMs = 180000);
 
 // Same request, but with stream:true. onDelta fires for every token as it
 // arrives, so the UI can print while she is still thinking. Falls back to

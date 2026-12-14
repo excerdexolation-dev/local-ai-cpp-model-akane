@@ -238,9 +238,12 @@ std::string Persona::systemPrompt(const std::vector<std::string>& memories) cons
 
     if (!memories.empty()) {
         p << "YOU REMEMBER\n";
-        size_t n = std::min<size_t>(memories.size(), 6);
-        for (size_t i = 0; i < n; ++i) p << "- " << memories[i] << "\n";
+        // Newest facts matter most; older ones fall off first.
+        size_t start = memories.size() > 8 ? memories.size() - 8 : 0;
+        for (size_t i = start; i < memories.size(); ++i) p << "- " << memories[i] << "\n";
     }
+    // Her own diary entry from the previous visit: cheap, stable continuity.
+    if (!diaryExcerpt.empty()) p << "YOUR DIARY (last time)\n" << diaryExcerpt << "\n";
     return p.str();
 }
 
